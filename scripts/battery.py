@@ -4,6 +4,7 @@ import glob
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -13,7 +14,13 @@ AUTO_ECO_THRESHOLD = 30
 PERFORMANCE_MIN_CHARGE = 30
 REFRESH_LOCK_THRESHOLD = 30
 CRITICAL_BATTERY_THRESHOLD = 10
+HIGH_CHARGE_THRESHOLD = 90
+LOW_CHARGE_THRESHOLD = 30
 AUTO_ECO_STATE_FILE = os.path.join(STATE_DIR, "waybar-auto-eco.json")
+REMINDER_STATE_FILE = os.path.join(STATE_DIR, "waybar-battery-reminder.json")
+REMINDER_SOCKET_PATH = f"/tmp/waybar_battery_reminder_{os.getuid()}.sock"
+REMINDER_LOCK_PATH = f"/tmp/waybar_battery_reminder_{os.getuid()}.lock"
+REMINDER_SCRIPT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "battery-reminder.py")
 POWER_ESTIMATE_STATE_FILE = os.path.join(STATE_DIR, "waybar-power-estimates.json")
 SYNC_LOCK_PATH = f"/tmp/waybar_power_sync_{os.getuid()}.lock"
 PROFILE_COMPUTE_FACTORS = {
@@ -54,8 +61,10 @@ def _load_json_state(path):
 def _save_json_state(path, data):
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
+        tmp_path = f"{path}.tmp.{os.getpid()}"
+        with open(tmp_path, "w") as f:
             json.dump(data, f)
+        os.replace(tmp_path, path)
     except OSError:
         pass
 
@@ -395,6 +404,94 @@ def reconcile_power_state(cap, status, current_profile):
     return current_profile
 
 
+def _send_reminder_ipc(message):
+    if not os.path.exists(REMINDER_SOCKET_PATH):
+        return False
+    try:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(0.3)
+        client.connect(REMINDER_SOCKET_PATH)
+        client.sendall((message + "\n").encode("utf-8"))
+        client.close()
+        return True
+    except OSError:
+        try:
+            os.unlink(REMINDER_SOCKET_PATH)
+        except OSError:
+            pass
+        return False
+
+
+def reconcile_battery_reminder(cap, status):
+    """Show/dismiss top-center reminder popup for >=90% charging or <30% discharging."""
+    if not os.path.exists(REMINDER_SCRIPT_PATH):
+        return
+
+    is_charging = status.lower() in ("charging", "full")
+    desired = None
+
+    lock_fd = None
+    try:
+        lock_fd = os.open(REMINDER_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    except OSError:
+        pass
+
+    try:
+        state = _load_json_state(REMINDER_STATE_FILE)
+        new_state = dict(state)
+
+        if is_charging:
+            new_state["low_dismissed"] = False
+            new_state["low_critical_dismissed"] = False
+            if cap is not None:
+                if cap < HIGH_CHARGE_THRESHOLD - 2:
+                    new_state["high_dismissed"] = False
+                if cap >= HIGH_CHARGE_THRESHOLD and not new_state.get("high_dismissed", False):
+                    desired = "high"
+        else:
+            new_state["high_dismissed"] = False
+            if cap is not None:
+                if cap >= LOW_CHARGE_THRESHOLD + 2:
+                    new_state["low_dismissed"] = False
+                    new_state["low_critical_dismissed"] = False
+                if cap < CRITICAL_BATTERY_THRESHOLD and not new_state.get("low_critical_dismissed", False):
+                    desired = "low"
+                elif cap < LOW_CHARGE_THRESHOLD and not new_state.get("low_dismissed", False):
+                    desired = "low"
+
+        if new_state != state:
+            _save_json_state(REMINDER_STATE_FILE, new_state)
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+    if desired is not None:
+        pct_arg = str(cap) if cap is not None else ""
+        if _send_reminder_ipc(f"update:{desired}:{pct_arg}"):
+            return
+        cmd = [sys.executable, REMINDER_SCRIPT_PATH, "--mode", desired]
+        if cap is not None:
+            cmd.extend(["--percent", str(cap)])
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+    elif os.path.exists(REMINDER_SOCKET_PATH):
+        _send_reminder_ipc("auto-close")
+
+
 def _compute_capacity(bat_path):
     bat_name = os.path.basename(bat_path)
     cap = _read_int(os.path.join(bat_path, "capacity"))
@@ -588,6 +685,7 @@ def get_battery_info():
     bat_name = os.path.basename(bat_paths[0]) if bat_paths else "BAT0"
 
     profile = reconcile_power_state(cap, status, get_power_profile())
+    reconcile_battery_reminder(cap, status)
     refresh_hz = get_current_refresh_hz()
     estimates = estimate_mode_runtimes(profile, refresh_hz, cap=cap, energy_now=energy_now, bat_name=bat_name)
 
