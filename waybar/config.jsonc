@@ -70,7 +70,8 @@
   "clock": {
     "timezone": "Asia/Kolkata",
     "format": "{:%I:%M %p}",
-    "tooltip-format": "{:%A, %d %B %Y}"
+    "tooltip-format": "{:%A, %d %B %Y}\nClick: open calendar",
+    "on-click": "~/.config/waybar/calendar-menu.sh"
   },
 
   "hyprland/window": {
